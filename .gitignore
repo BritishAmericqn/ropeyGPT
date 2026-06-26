@@ -1,0 +1,17 @@
+# python
+.venv/
+__pycache__/
+*.py[cod]
+
+# benchwarmer runtime files
+bench_input.json
+bench_output.json
+eval_logprobs.jsonl
+bench_result.json
+
+# model checkpoints
+*.pt
+*.pth
+
+# data (bring your own corpus)
+data/input.txt
