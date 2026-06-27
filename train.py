@@ -14,11 +14,11 @@ from torch.nn import functional as F
 # -------------------------
 batch_size   = 32
 block_size   = 128       # training context length
-max_iters    = 3000
-eval_interval = 300
+max_iters    = 200       # CPU-friendly default; benchwarmer overrides via hyperparameters.max_steps
+eval_interval = 100
 learning_rate = 1e-3
 device = "cuda" if torch.cuda.is_available() else "cpu"
-eval_iters   = 100
+eval_iters   = 20
 
 n_embd   = 128
 n_head   = 4
