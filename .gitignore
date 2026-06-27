@@ -8,6 +8,7 @@ bench_input.json
 bench_output.json
 eval_logprobs.jsonl
 bench_result.json
+trajectory.npz
 
 # model checkpoints
 *.pt

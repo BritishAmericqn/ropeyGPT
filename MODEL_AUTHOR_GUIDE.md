@@ -74,6 +74,27 @@ output_file = "bench_output.json"  # default
 
 If this file is absent, all defaults apply.
 
+### Make sure your dependencies are importable
+
+Benchwarmer runs `entry_point` as a subprocess using whatever `python` is on the PATH at the
+time you invoke it. If your model lives in its own virtualenv (e.g. it imports `torch`), the
+bare `python train.py` default will fail with `ModuleNotFoundError` unless that venv is active.
+Pick one:
+
+- **Activate your venv first**, then run benchwarmer (it's installed globally via pipx, so it's
+  still on your PATH): `source .venv/bin/activate && benchwarmer validate .`
+- **Or point `entry_point` at your venv's interpreter** so it's self-contained:
+
+```toml
+[invoke]
+entry_point = ".venv/bin/python train.py"   # POSIX
+# entry_point = ".venv\\Scripts\\python train.py"   # Windows
+```
+
+> Tip: `benchwarmer validate` runs a fast smoke test — it supplies a small bundled corpus and
+> sets `hyperparameters.max_steps` to a low value, so honor `max_steps` (see Step 2) and your
+> validation run will finish in seconds instead of running your full training schedule.
+
 ---
 
 ## Step 2 — Read `bench_input.json`
@@ -239,6 +260,7 @@ Write this file before exiting. The `run_id` must match exactly.
 | `inference.eval_logprobs_path` | optional | Relative path to `eval_logprobs.jsonl` |
 | `inference.generations` | optional | List of generated outputs |
 | `inference.timing` | optional | Prefill/decode split timing |
+| `trajectory_path` | optional | Relative path to `trajectory.npz` (see §6); only read when `bench_input.trajectory.capture` is true |
 
 **Never include:** `perplexity`, `bits_per_byte`, `flops`, `tokens_per_sec`, `throughput`, `converged_step`, or any other derived metric. Benchwarmer will log a warning and drop these fields.
 
@@ -277,6 +299,94 @@ byte_len = len(surface_text.encode("utf-8"))  # UTF-8 bytes
 if token_id in {tokenizer.bos_token_id, tokenizer.eos_token_id, tokenizer.pad_token_id}:
     byte_len = 0
 ```
+
+---
+
+## Step 6 — Write `trajectory.npz` (optional, for the trajectory view)
+
+When benchwarmer is invoked with `--trajectory`, `bench_input["trajectory"]["capture"]`
+is `true`. If you don't add this support, **the run still succeeds** — benchwarmer simply
+won't show a trajectory for that model. If you do add it, benchwarmer projects your
+optimizer's path through parameter space onto a 3-D scatter plot in the dashboard.
+
+> **Common mistake:** Forgetting to read `capture` from `bench_input` and act on it.
+> If your `train.py` ignores `bench_input["trajectory"]`, no `.npz` will be written and
+> the trajectory view will remain empty even when you pass `--trajectory`.
+
+### 6a — Read the trajectory config (at startup, alongside other bench_input fields)
+
+```python
+trajectory_cfg   = bench_input.get("trajectory", {})
+capture_trajectory = bool(trajectory_cfg.get("capture", False))
+trajectory_every_n = int(trajectory_cfg.get("every_n_steps", 50))
+```
+
+If `capture_trajectory` is `False` you can skip everything else in this section.
+
+### 6b — Collect snapshots inside your training loop
+
+At startup, allocate a list for snapshots. Inside your training loop, append a flattened
+copy of all model parameters on the requested cadence:
+
+**PyTorch:**
+```python
+snapshots: list = []
+
+for step in range(1, max_steps + 1):
+    # ... optimizer.zero_grad() / loss.backward() / optimizer.step() ...
+
+    if capture_trajectory and step % trajectory_every_n == 0:
+        flat = np.concatenate(
+            [p.detach().cpu().numpy().ravel() for p in model.parameters()]
+        )
+        snapshots.append(flat)
+
+# Always include the final weights so the trajectory ends at the trained model.
+if capture_trajectory:
+    final = np.concatenate(
+        [p.detach().cpu().numpy().ravel() for p in model.parameters()]
+    )
+    if not snapshots or not np.array_equal(snapshots[-1], final):
+        snapshots.append(final)
+```
+
+**NumPy / JAX / other frameworks:**
+```python
+# Flatten all parameters into a single 1-D float32 array however your framework does it.
+# The important constraint: every snapshot must have the same length D.
+flat = np.concatenate([np.asarray(p).ravel() for p in all_params]).astype(np.float32)
+snapshots.append(flat)
+```
+
+### 6c — Write `trajectory.npz` and set `bench_output.trajectory_path`
+
+After the training loop, before writing `bench_output.json`:
+
+```python
+trajectory_path_str = None
+
+if capture_trajectory and len(snapshots) >= 2:
+    import numpy as np
+    snapshots_arr = np.asarray(snapshots, dtype=np.float32)  # shape: (T, D)
+    np.savez("trajectory.npz", snapshots=snapshots_arr)
+    trajectory_path_str = "trajectory.npz"
+    print(f"  wrote trajectory.npz ({snapshots_arr.shape[0]} snapshots, dim {snapshots_arr.shape[1]})")
+
+# In your bench_output dict:
+if trajectory_path_str is not None:
+    output["trajectory_path"] = trajectory_path_str
+```
+
+**Requirements:**
+- Array key must be exactly `"snapshots"`.
+- Shape must be `(T, D)` — same `D` for every snapshot, `T ≥ 2`.
+- dtype `float32` (benchwarmer rejects other dtypes).
+- Path is relative to your working directory (the directory `train.py` runs in).
+- If fewer than 2 snapshots were collected, omit `trajectory_path` entirely — don't set it to `null`.
+
+Benchwarmer projects these snapshots with PCA and stores only the low-dimensional
+coordinates. Only the most recent run per model/dataset retains the raw `.npz`, so older
+runs cannot be re-projected — a documented limitation.
 
 ---
 

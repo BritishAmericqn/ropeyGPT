@@ -4,6 +4,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
@@ -19,6 +20,10 @@ eval_interval = 100
 learning_rate = 1e-3
 device = "cuda" if torch.cuda.is_available() else "cpu"
 eval_iters   = 20
+
+warmup_steps = 20        # linear LR warmup before cosine decay
+min_lr       = 1e-4      # cosine decay floor
+grad_clip    = 1.0       # max grad norm (<= 0 disables clipping)
 
 n_embd   = 128
 n_head   = 4
@@ -80,6 +85,19 @@ def estimate_loss(model: nn.Module, train_data: torch.Tensor, val_data: torch.Te
 
 
 # -------------------------
+# LR schedule
+# -------------------------
+def get_lr(step: int, max_steps: int, warmup: int, max_lr: float, min_lr_: float) -> float:
+    """Linear warmup followed by cosine decay to min_lr."""
+    if warmup > 0 and step < warmup:
+        return max_lr * (step + 1) / warmup
+    if step >= max_steps:
+        return min_lr_
+    ratio = (step - warmup) / max(1, max_steps - warmup)
+    return min_lr_ + 0.5 * (max_lr - min_lr_) * (1 + math.cos(math.pi * ratio))
+
+
+# -------------------------
 # RoPE helpers
 # -------------------------
 def _rotated_dim(head_dim: int, pct: float) -> int:
@@ -104,13 +122,13 @@ def build_rope_cache(seq_len: int, head_dim: int, theta: float, device) -> tuple
 
 def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """
-    x   : [B, T, head_dim]
-    cos : [seq_len, head_dim]  (sliced to T inside)
-    sin : [seq_len, head_dim]
+    x   : [B, n_head, T, rot_dim]
+    cos : [seq_len, rot_dim]  (sliced to T inside)
+    sin : [seq_len, rot_dim]
     """
-    T = x.size(1)
-    cos = cos[:T].unsqueeze(0)   # [1, T, head_dim]
-    sin = sin[:T].unsqueeze(0)
+    T = x.size(-2)
+    cos = cos[:T].view(1, 1, T, -1)   # broadcast over batch and head axes
+    sin = sin[:T].view(1, 1, T, -1)
     x1, x2 = x.chunk(2, dim=-1)
     rotated = torch.cat([-x2, x1], dim=-1)
     return x * cos + rotated * sin
@@ -119,83 +137,82 @@ def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch
 # -------------------------
 # model pieces
 # -------------------------
-class Head(nn.Module):
-    """One head of causal self-attention with RoPE."""
+class CausalSelfAttention(nn.Module):
+    """Fused multi-head causal self-attention with RoPE."""
 
-    def __init__(self, head_size: int):
+    def __init__(self):
         super().__init__()
-        assert head_size % 2 == 0, f"head_size must be even for RoPE, got {head_size}"
-        self.rot_dim = _rotated_dim(head_size, rotary_pct)
-        self.key   = nn.Linear(n_embd, head_size, bias=False)
-        self.query = nn.Linear(n_embd, head_size, bias=False)
-        self.value = nn.Linear(n_embd, head_size, bias=False)
-        self.dropout = nn.Dropout(dropout)
-        self.head_size = head_size
+        self.head_dim = n_embd // n_head
+        assert self.head_dim % 2 == 0, f"head_dim must be even for RoPE, got {self.head_dim}"
+        self.rot_dim = _rotated_dim(self.head_dim, rotary_pct)
+        self.qkv  = nn.Linear(n_embd, 3 * n_embd, bias=False)
+        self.proj = nn.Linear(n_embd, n_embd, bias=False)
+        self.resid_dropout = nn.Dropout(dropout)
+        self.attn_drop = dropout
+
+    def _apply_rope(self, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+        if self.rot_dim == self.head_dim:
+            return apply_rotary(q, cos, sin), apply_rotary(k, cos, sin)
+        q_rot, q_pass = q[..., :self.rot_dim], q[..., self.rot_dim:]
+        k_rot, k_pass = k[..., :self.rot_dim], k[..., self.rot_dim:]
+        c = cos[..., :self.rot_dim]
+        s = sin[..., :self.rot_dim]
+        q = torch.cat([apply_rotary(q_rot, c, s), q_pass], dim=-1)
+        k = torch.cat([apply_rotary(k_rot, c, s), k_pass], dim=-1)
+        return q, k
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
         B, T, C = x.shape
-        k = self.key(x)    # [B, T, head_size]
-        q = self.query(x)
-        v = self.value(x)
+        q, k, v = self.qkv(x).split(n_embd, dim=2)
+        q = q.view(B, T, n_head, self.head_dim).transpose(1, 2)   # [B, nh, T, hd]
+        k = k.view(B, T, n_head, self.head_dim).transpose(1, 2)
+        v = v.view(B, T, n_head, self.head_dim).transpose(1, 2)
 
-        # apply RoPE to the rotated slice of Q and K
-        if self.rot_dim == self.head_size:
-            q = apply_rotary(q, cos, sin)
-            k = apply_rotary(k, cos, sin)
-        else:
-            q_rot, q_pass = q[..., :self.rot_dim], q[..., self.rot_dim:]
-            k_rot, k_pass = k[..., :self.rot_dim], k[..., self.rot_dim:]
-            q = torch.cat([apply_rotary(q_rot, cos[..., :self.rot_dim], sin[..., :self.rot_dim]), q_pass], dim=-1)
-            k = torch.cat([apply_rotary(k_rot, cos[..., :self.rot_dim], sin[..., :self.rot_dim]), k_pass], dim=-1)
+        q, k = self._apply_rope(q, k, cos, sin)
 
-        # causal attention scores
-        scale = self.head_size ** -0.5
-        wei = q @ k.transpose(-2, -1) * scale                       # [B, T, T]
-        causal_mask = torch.tril(torch.ones(T, T, device=x.device)).bool()
-        wei = wei.masked_fill(~causal_mask, float("-inf"))
-        wei = F.softmax(wei, dim=-1)
-        wei = self.dropout(wei)
-
-        out = wei @ v   # [B, T, head_size]
-        return out
-
-
-class MultiHeadAttention(nn.Module):
-    def __init__(self, num_heads: int, head_size: int):
-        super().__init__()
-        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
-        self.proj  = nn.Linear(n_embd, n_embd)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
-        out = torch.cat([h(x, cos, sin) for h in self.heads], dim=-1)
-        out = self.proj(out)
-        out = self.dropout(out)
-        return out
+        out = F.scaled_dot_product_attention(
+            q, k, v,
+            is_causal=True,
+            dropout_p=self.attn_drop if self.training else 0.0,
+        )
+        out = out.transpose(1, 2).contiguous().view(B, T, C)
+        return self.resid_dropout(self.proj(out))
 
 
 class FeedForward(nn.Module):
+    """SwiGLU feed-forward (Llama/PaLM style)."""
+
     def __init__(self, n_embd: int):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(n_embd, 4 * n_embd),
-            nn.GELU(),
-            nn.Linear(4 * n_embd, n_embd),
-            nn.Dropout(dropout),
-        )
+        hidden = int(2 / 3 * 4 * n_embd)
+        hidden = (hidden + 7) // 8 * 8   # round up to a multiple of 8 for nicer matmuls
+        self.gate = nn.Linear(n_embd, hidden, bias=False)
+        self.up   = nn.Linear(n_embd, hidden, bias=False)
+        self.down = nn.Linear(hidden, n_embd, bias=False)
+        self.drop = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor):
-        return self.net(x)
+        return self.drop(self.down(F.silu(self.gate(x)) * self.up(x)))
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor):
+        norm = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return norm * self.weight
 
 
 class Block(nn.Module):
     def __init__(self, n_embd: int, n_head: int):
         super().__init__()
-        head_size = n_embd // n_head
-        self.sa   = MultiHeadAttention(n_head, head_size)
+        self.sa   = CausalSelfAttention()
         self.ffwd = FeedForward(n_embd)
-        self.ln1  = nn.LayerNorm(n_embd)
-        self.ln2  = nn.LayerNorm(n_embd)
+        self.ln1  = RMSNorm(n_embd)
+        self.ln2  = RMSNorm(n_embd)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
         x = x + self.sa(self.ln1(x), cos, sin)
@@ -210,8 +227,9 @@ class RopeyGPT(nn.Module):
         assert head_size % 2 == 0, f"n_embd / n_head must be even, got {head_size}"
         self.token_embedding = nn.Embedding(vocab_size, n_embd)
         self.blocks = nn.ModuleList([Block(n_embd, n_head) for _ in range(n_layer)])
-        self.ln_f   = nn.LayerNorm(n_embd)
-        self.lm_head = nn.Linear(n_embd, vocab_size)
+        self.ln_f   = RMSNorm(n_embd)
+        self.lm_head = nn.Linear(n_embd, vocab_size, bias=False)
+        self.lm_head.weight = self.token_embedding.weight   # weight tying
 
     def _rope(self, T: int):
         head_size = n_embd // n_head
@@ -289,6 +307,7 @@ def run_standalone():
 def run_benchwarmer():
     global batch_size, block_size, max_iters, learning_rate
     global rope_theta, rotary_pct, eval_block_size
+    global warmup_steps, min_lr, grad_clip
 
     bench_input   = json.loads(Path("bench_input.json").read_text(encoding="utf-8"))
     run_id        = bench_input["run_id"]
@@ -298,6 +317,10 @@ def run_benchwarmer():
     hparams       = bench_input.get("hyperparameters", {})
     inference_cfg = bench_input.get("inference", {})
 
+    trajectory_cfg     = bench_input.get("trajectory", {})
+    capture_trajectory = bool(trajectory_cfg.get("capture", False))
+    trajectory_every_n = max(1, int(trajectory_cfg.get("every_n_steps", 50)))
+
     # --- apply hyperparameters ---
     if "lr"          in hparams: learning_rate   = float(hparams["lr"])
     if "batch_size"  in hparams: batch_size      = int(hparams["batch_size"])
@@ -305,6 +328,9 @@ def run_benchwarmer():
     if "max_seq_len" in hparams: block_size      = int(hparams["max_seq_len"])
     if "rope_theta"  in hparams: rope_theta      = float(hparams["rope_theta"])
     if "rotary_pct"  in hparams: rotary_pct      = float(hparams["rotary_pct"])
+    if "warmup_steps" in hparams: warmup_steps   = int(hparams["warmup_steps"])
+    if "min_lr"      in hparams: min_lr          = float(hparams["min_lr"])
+    if "grad_clip"   in hparams: grad_clip       = float(hparams["grad_clip"])
     if "eval_block_size" in hparams:
         eval_block_size = int(hparams["eval_block_size"])
     else:
@@ -333,7 +359,7 @@ def run_benchwarmer():
         )
 
     architecture = {
-        "name": "ropeygpt",
+        "name": "ropeygpt-v2",
         "total_params": None,
         "tokenizer": {"name": "char", "vocab_size": vocab_size},
         "layers": (
@@ -347,6 +373,7 @@ def run_benchwarmer():
 
     training_output  = None
     inference_output = None
+    trajectory_path_str = None
     status = "complete"
 
     try:
@@ -364,6 +391,7 @@ def run_benchwarmer():
             steps_log  = []
             tokens_seen = 0
             eval_src   = eval_data if eval_data is not None else train_data
+            snapshots: list = []
             t0 = time.perf_counter()
 
             for it in range(max_iters):
@@ -372,25 +400,41 @@ def run_benchwarmer():
                     losses = estimate_loss(model, train_data, eval_src)
                     print(f"step {it}: train {losses['train']:.4f}  val {losses['val']:.4f}", flush=True)
 
+                lr = get_lr(it, max_iters, warmup_steps, learning_rate, min_lr)
+                for pg in optimizer.param_groups:
+                    pg["lr"] = lr
+
                 xb, yb = get_batch(train_data)
                 logits, loss = model(xb, yb)
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
 
-                grad_norm = sum(
-                    p.grad.data.norm(2).item() ** 2
-                    for p in model.parameters()
-                    if p.grad is not None
-                ) ** 0.5
+                if grad_clip > 0:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), grad_clip
+                    ).item()
+                else:
+                    grad_norm = sum(
+                        p.grad.data.norm(2).item() ** 2
+                        for p in model.parameters()
+                        if p.grad is not None
+                    ) ** 0.5
 
                 optimizer.step()
                 tokens_seen += batch_size * block_size
+
+                if capture_trajectory and (it + 1) % trajectory_every_n == 0:
+                    snapshots.append(
+                        np.concatenate(
+                            [p.detach().cpu().numpy().ravel() for p in model.parameters()]
+                        )
+                    )
 
                 step_record: dict = {
                     "step": it + 1,
                     "train_loss": loss.item(),
                     "grad_norm": grad_norm,
-                    "lr": learning_rate,
+                    "lr": lr,
                 }
                 if do_eval:
                     step_record["val_loss"] = losses["val"]
@@ -402,6 +446,23 @@ def run_benchwarmer():
                 "wall_clock_sec": time.perf_counter() - t0,
             }
             torch.save(model.state_dict(), "ropeygpt.pt")
+
+            # ---- trajectory snapshot file ----
+            if capture_trajectory:
+                final = np.concatenate(
+                    [p.detach().cpu().numpy().ravel() for p in model.parameters()]
+                )
+                if not snapshots or not np.array_equal(snapshots[-1], final):
+                    snapshots.append(final)
+                if len(snapshots) >= 2:
+                    snapshots_arr = np.asarray(snapshots, dtype=np.float32)   # (T, D)
+                    np.savez("trajectory.npz", snapshots=snapshots_arr)
+                    trajectory_path_str = "trajectory.npz"
+                    print(
+                        f"  wrote trajectory.npz "
+                        f"({snapshots_arr.shape[0]} snapshots, dim {snapshots_arr.shape[1]})",
+                        flush=True,
+                    )
 
         # ---- inference ----
         if mode in ("inference", "both"):
@@ -517,6 +578,7 @@ def run_benchwarmer():
     }
     if training_output  is not None: output["training"]   = training_output
     if inference_output is not None: output["inference"]  = inference_output
+    if trajectory_path_str is not None: output["trajectory_path"] = trajectory_path_str
 
     Path("bench_output.json").write_text(json.dumps(output, indent=2), encoding="utf-8")
     sys.exit(0 if status == "complete" else 1)
